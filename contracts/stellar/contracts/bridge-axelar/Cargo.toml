@@ -1,0 +1,23 @@
+[package]
+name = "bridge-axelar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+doctest = false
+
+[dependencies]
+soroban-sdk = { workspace = true }
+bridge-traits = { path = "../bridge-traits" }
+stellar-axelar-gateway = { version = "2.0.0", features = ["library"] }
+stellar-axelar-std = { version = "2.0.0", features = ["derive"] }
+stellar-axelar-gas-service = { version = "2.0.0", features = ["library"] }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+
+[features]
+testutils = ["soroban-sdk/testutils"]

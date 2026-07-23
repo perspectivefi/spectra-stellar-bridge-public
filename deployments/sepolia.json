@@ -1,0 +1,36 @@
+{
+  "network": "sepolia",
+  "chainId": 11155111,
+  "deployedAt": "2026-03-22T00:00:00Z",
+  "deployer": "0x840C9B4a51f5246d757795a7425CEB64E46aE17D",
+  "contracts": {
+    "AccessManager": {
+      "address": "0x2086b7C909e8929C48535E8A69827F75AEfEeA97"
+    },
+    "PTBridge": {
+      "proxy": "0x17E5256Cd07708068e40128B3358360a3612AEe0",
+      "implementation": "0x33DB432B4C54a1a37f31f1875A52C6f73AE2EEa2"
+    },
+    "AxelarMessenger": {
+      "proxy": "0x2d28d109aeBdb7F976a6104446539Dfbc699D391",
+      "implementation": "0x77D3e43b846f582a62bAE27B0f01B34492965E30"
+    },
+    "WrappedStellarPT": {
+      "beacon": "0x48eAc934237866494E153D890fAE17D64Eda75Ae",
+      "implementation": "0x3B5e43D7a590e29f832bC2136B5B6b24B1037426"
+    }
+  },
+  "axelar": {
+    "gateway": "0xe432150cce91c13a887f7D836923d5597adD8E31",
+    "gasService": "0xbE406F0189A0B4cf3A05C286473D23791Dd44Cc6"
+  },
+  "configuration": {
+    "stellarBridgeAddress": "CCFYIX4QBD4GGXHQ6UGU7HD3LJLGLSFT2QHU7L5AEX5XKAJWSDOXE4B3",
+    "stellarChainIdentifier": "stellar-2026-q1-2",
+    "trustedRemote": {
+      "chain": "stellar-2026-q1-2",
+      "address": "CCFYIX4QBD4GGXHQ6UGU7HD3LJLGLSFT2QHU7L5AEX5XKAJWSDOXE4B3"
+    },
+    "_note": "Both stellarBridgeAddress and trustedRemote point to the Stellar MESSENGER contract, NOT the bridge. Axelar gateway calls execute() on the destination, which is the messenger."
+  }
+}

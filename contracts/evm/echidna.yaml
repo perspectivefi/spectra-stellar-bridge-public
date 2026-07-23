@@ -1,0 +1,32 @@
+# Echidna configuration for PTBridge property testing
+# Run: echidna test/echidna/EchidnaPTBridge.sol --contract EchidnaPTBridge --config echidna.yaml
+
+# Test configuration
+testMode: property
+testLimit: 50000
+shrinkLimit: 5000
+
+# Corpus configuration
+corpusDir: echidna-corpus
+
+# Sequence configuration
+seqLen: 100
+
+# Coverage
+coverage: true
+coverageFormats: ["html", "txt"]
+
+# Contract configuration
+deployer: "0x10000"
+sender: ["0x20000", "0x20001", "0x20002"]
+balanceContract: 1000000000000000000000
+balanceAddr: 1000000000000000000000
+
+# Compilation (use Foundry)
+cryticArgs: ["--foundry-out-directory", "out", "--foundry-compile-all"]
+
+# Filter functions (don't fuzz these)
+filterFunctions: []
+
+# Blacklist functions that shouldn't be called directly
+filterBlacklist: true

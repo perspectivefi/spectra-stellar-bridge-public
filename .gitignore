@@ -1,0 +1,43 @@
+# Dependencies
+node_modules/
+
+# Build artifacts
+contracts/evm/out/
+contracts/evm/cache/
+contracts/stellar/target/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Foundry
+contracts/evm/broadcast/
+contracts/evm/lib/
+contracts/evm/dependencies/
+
+# Rust
+Cargo.lock
+*.pdb
+
+# Soroban test snapshots (regenerated every test run)
+**/test_snapshots/
+
+# Agent config
+AGENTS.md
+
+# Security tool outputs
+contracts/evm/crytic-export/
+contracts/evm/echidna-corpus/
+contracts/evm/security-reports/
+AGENTS.md
+deployment-testnet.json
+deployment-mainnet.json
+deployment-*.json.bak

@@ -1,0 +1,19 @@
+{
+  "network": "testnet",
+  "timestamp": "2026-01-28T18:33:32Z",
+  "deployer": "deployer",
+  "contracts": {
+    "registry": "CBKL5VKD326XQGDTEA3HWQ3WJVQQ4QCKVKGUIESTG6PMWMQDQBAGXEYN",
+    "bridge": "CD2L5LRQZAJPNKBXSZP25H6QSAJLTNIOZZK6OMXSWZNYHTSUC53CM4LW",
+    "wrapped_pt_wasm_hash": "f566aa559ca809d8c3b8a34f11b23c72c058ddc2e8f365b9bdff6b4ebf711446"
+  },
+  "axelar": {
+    "gateway": "CCSNWHMQSPTW4PS7L32OIMH7Z6NFNCKYZKNFSWRSYX7MK64KHBDZDT5I",
+    "gas_service": "CAZUKAFB5XHZKFZR7B5HIKB6BBMYSZIV3V2VWFTQWKYEMONWK2ZLTZCT",
+    "gas_token": "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"
+  },
+  "configuration": {
+    "evm_chain": "ethereum-sepolia",
+    "evm_bridge": "0x67224c4Af724D64A4bf475843384990A923D7958"
+  }
+}

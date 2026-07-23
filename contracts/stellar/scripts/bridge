@@ -1,0 +1,937 @@
+#!/usr/bin/env bash
+#
+# Spectra Stellar Bridge — unified dispatcher.
+#
+# This is the single shell entrypoint behind the Makefile. Users should
+# normally invoke `make <target>` instead of calling this directly; the
+# Makefile exports the env vars (STELLAR_NETWORK, STELLAR_ACCOUNT,
+# AXELAR_GATEWAY, …) that this script consumes.
+#
+# Usage:
+#   scripts/bridge <subcommand> [args]
+#
+# Subcommands:
+#   deploy                       Deploy + initialize bridge stack
+#   deploy-fake-pt               Opt-in: deploy fake-PT and mint to deployer
+#   set-trusted-remote           Set trusted remote for an EVM chain
+#   set-fee                      Configure bridge fee BPS + recipient
+#   set-rate-limit               Per-PT rate limit
+#   set-wasm-hash                Update wrapped-PT WASM hash on bridge
+#   set-roles                    Rotate operator/guardian/upgrader/admin
+#   set-messenger                Swap messenger adapter on bridge
+#   set-messenger-bridge         Update bridge address on messenger
+#   pause | unpause              Emergency pause / unpause
+#   status                       Snapshot of bridge configuration
+#   query                        Generic read-only invoke
+#   help                         Show this help
+#
+
+set -euo pipefail
+
+# -------------------------------------------------------------------
+# Output helpers
+# -------------------------------------------------------------------
+RED=$'\033[0;31m'; GREEN=$'\033[0;32m'; YELLOW=$'\033[1;33m'
+BLUE=$'\033[0;34m'; BOLD=$'\033[1m';   NC=$'\033[0m'
+
+info()    { printf '%s[INFO]%s    %s\n' "$BLUE"   "$NC" "$*"; }
+ok()      { printf '%s[OK]%s      %s\n' "$GREEN"  "$NC" "$*"; }
+warn()    { printf '%s[WARN]%s    %s\n' "$YELLOW" "$NC" "$*" >&2; }
+err()     { printf '%s[ERROR]%s   %s\n' "$RED"    "$NC" "$*" >&2; }
+die()     { err "$@"; exit 1; }
+
+# -------------------------------------------------------------------
+# Paths
+# -------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STELLAR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$STELLAR_DIR/../.." && pwd)"
+TARGET_DIR="$STELLAR_DIR/target/wasm32v1-none/release"
+
+# Auto-load repo-root .env if present (operational config only; never secrets).
+[ -f "$REPO_ROOT/.env" ] && { set -a; . "$REPO_ROOT/.env"; set +a; }
+
+# Stellar signing keys must live in the stellar CLI identity store
+# (~/.config/stellar/identity/<alias>.toml), not in .env. If the operator's
+# .env still carries the raw secret, drop it from this script's env so it
+# doesn't leak to any subprocess we spawn (forge, curl, jq, stellar CLI).
+if [ -n "${STELLAR_SECRET:-}" ] || [ -n "${STELLAR_PUBLIC:-}" ]; then
+    warn "STELLAR_SECRET/STELLAR_PUBLIC found in env — unsetting. Keep keys in the stellar CLI identity (stellar keys add <alias> --secret-key)."
+    unset STELLAR_SECRET STELLAR_PUBLIC
+fi
+
+# -------------------------------------------------------------------
+# Required env (Makefile supplies these)
+# -------------------------------------------------------------------
+: "${STELLAR_NETWORK:=testnet}"
+: "${STELLAR_ACCOUNT:?STELLAR_ACCOUNT is required (set in repo-root .env or env)}"
+
+case "$STELLAR_NETWORK" in
+    testnet|mainnet) ;;
+    *) die "STELLAR_NETWORK must be 'testnet' or 'mainnet' (got: $STELLAR_NETWORK)" ;;
+esac
+
+DEPLOYMENT_FILE="$STELLAR_DIR/deployment-${STELLAR_NETWORK}.json"
+
+# Minimum deployer XLM balance for mainnet (configurable via env)
+: "${MIN_DEPLOYER_BALANCE_XLM:=100}"
+
+# Dry-run mode: log commands without submitting any tx.
+DRY_RUN="${DRY_RUN:-0}"
+is_dry_run() { [ "$DRY_RUN" = "1" ]; }
+
+# Resume mode: skip upload + deploy (contracts already on-chain), go straight
+# to initialize + chain config. Pass WASM_HASH + BRIDGE_ADDRESS +
+# MESSENGER_ADDRESS in env pointing at the partial deploy to resume from.
+RESUME="${RESUME:-0}"
+is_resume() { [ "$RESUME" = "1" ]; }
+
+# Accumulated simulation cost (XLM) across dry-run steps.
+DRY_RUN_TX_COUNT=0
+
+# -------------------------------------------------------------------
+# Tool checks
+# -------------------------------------------------------------------
+require_tools() {
+    local missing=()
+    for t in stellar jq; do
+        command -v "$t" >/dev/null 2>&1 || missing+=("$t")
+    done
+    [ ${#missing[@]} -eq 0 ] || die "Missing required tools: ${missing[*]}"
+}
+
+# -------------------------------------------------------------------
+# Mainnet guards
+# -------------------------------------------------------------------
+is_mainnet() { [ "$STELLAR_NETWORK" = "mainnet" ]; }
+
+guard_mainnet() {
+    is_mainnet || return 0
+
+    # CI / scripted bypass (must match exactly)
+    if [ "${STELLAR_CONFIRM_MAINNET:-}" = "I_UNDERSTAND" ]; then
+        warn "Proceeding on MAINNET (STELLAR_CONFIRM_MAINNET=I_UNDERSTAND)"
+        return 0
+    fi
+
+    [ -t 0 ] || die "MAINNET op requires interactive prompt or STELLAR_CONFIRM_MAINNET=I_UNDERSTAND"
+
+    printf '\n%s%s== MAINNET OPERATION ==%s\n' "$BOLD" "$RED" "$NC"
+    printf '  Subcommand: %s\n' "${SUBCMD:-?}"
+    printf '  Account:    %s\n' "$STELLAR_ACCOUNT"
+    printf '  Network:    %s\n' "$STELLAR_NETWORK"
+    printf '\nType %sMAINNET%s to continue, anything else to abort: ' "$BOLD" "$NC"
+    local reply; read -r reply
+    [ "$reply" = "MAINNET" ] || die "Aborted."
+}
+
+check_clean_git() {
+    is_mainnet || return 0
+    [ "${STELLAR_ALLOW_DIRTY:-}" = "1" ] && { warn "STELLAR_ALLOW_DIRTY=1 — skipping git-clean check"; return 0; }
+    git -C "$REPO_ROOT" diff --quiet HEAD -- 2>/dev/null \
+        || die "Working tree is dirty. Commit/stash, or set STELLAR_ALLOW_DIRTY=1 for emergencies."
+    info "Git: clean at $(git -C "$REPO_ROOT" rev-parse --short HEAD)"
+}
+
+horizon_url() {
+    if is_mainnet; then echo "https://horizon.stellar.org"
+    else                echo "https://horizon-testnet.stellar.org"
+    fi
+}
+
+get_balance() {
+    # Echoes native XLM balance as decimal string ("0" if account missing).
+    local addr bal
+    addr=$(stellar keys address "$STELLAR_ACCOUNT")
+    bal=$(curl -sS "$(horizon_url)/accounts/${addr}" 2>/dev/null \
+        | jq -r '.balances[]? | select(.asset_type=="native") | .balance' 2>/dev/null)
+    [ -n "$bal" ] || bal="0"
+    printf '%s\n' "$bal"
+}
+
+check_balance() {
+    is_mainnet || return 0
+    local bal; bal=$(get_balance)
+    info "Deployer XLM balance: $bal"
+    # awk for float compare (bal can be "100.0000000")
+    if awk -v b="$bal" -v m="$MIN_DEPLOYER_BALANCE_XLM" 'BEGIN{exit !(b+0 >= m+0)}'; then
+        return 0
+    fi
+    warn "Deployer balance ${bal} XLM < threshold ${MIN_DEPLOYER_BALANCE_XLM} XLM."
+    # CI bypass
+    if [ "${STELLAR_BALANCE_OVERRIDE:-}" = "I_UNDERSTAND" ]; then
+        warn "STELLAR_BALANCE_OVERRIDE=I_UNDERSTAND — proceeding."
+        return 0
+    fi
+    # Interactive override
+    if [ -t 0 ]; then
+        printf 'Proceed anyway? Type %sCONTINUE%s to override: ' "$BOLD" "$NC"
+        local reply; read -r reply
+        [ "$reply" = "CONTINUE" ] && { warn "Balance check overridden interactively."; return 0; }
+    fi
+    die "Aborted. Lower MIN_DEPLOYER_BALANCE_XLM in .env, set STELLAR_BALANCE_OVERRIDE=I_UNDERSTAND, or fund the deployer."
+}
+
+# Pre/post cost tracking. Call start_cost_tracking() at the start of any
+# subcommand that submits transactions; the EXIT trap reports the delta.
+PRE_BAL=""
+start_cost_tracking() {
+    PRE_BAL=$(get_balance)
+    info "Pre-tx XLM balance: $PRE_BAL"
+    trap report_cost_on_exit EXIT
+}
+
+report_cost_on_exit() {
+    local rc=$? post delta
+    # Disarm the trap so any failure inside doesn't recurse.
+    trap - EXIT
+    if [ -n "$PRE_BAL" ]; then
+        post=$(get_balance) || post="$PRE_BAL"
+        delta=$(awk -v p="$PRE_BAL" -v q="$post" 'BEGIN{printf "%.7f", p - q}')
+        printf '\n%s[COST]%s    XLM spent: %s  (pre=%s  post=%s)\n' \
+            "$YELLOW" "$NC" "$delta" "$PRE_BAL" "$post"
+    fi
+    # Preserve the script's original exit code.
+    exit "$rc"
+}
+
+# -------------------------------------------------------------------
+# Safe invoke / deploy (no eval; array args)
+# -------------------------------------------------------------------
+safe_invoke() {
+    # Usage: safe_invoke <contract_id> <fn> [args...]
+    local id="$1" fn="$2"; shift 2
+    local fee="${STELLAR_INCLUSION_FEE:-}"
+    if is_dry_run; then
+        info "[DRY-RUN] stellar contract invoke --id $id -- $fn $*"
+        return 0
+    fi
+    if [ -n "$fee" ]; then
+        stellar contract invoke \
+            --network "$STELLAR_NETWORK" \
+            --source "$STELLAR_ACCOUNT" \
+            --id "$id" \
+            --inclusion-fee "$fee" \
+            -- "$fn" "$@"
+    else
+        stellar contract invoke \
+            --network "$STELLAR_NETWORK" \
+            --source "$STELLAR_ACCOUNT" \
+            --id "$id" \
+            -- "$fn" "$@"
+    fi
+}
+
+# Read-only invoke. Requires the installed stellar CLI to support --send=no.
+# We deliberately do NOT fall back to a real invoke: on mainnet that would
+# submit (and pay for) what was intended as a read.
+safe_query() {
+    local id="$1" fn="$2"; shift 2
+    stellar contract invoke \
+        --network "$STELLAR_NETWORK" \
+        --source "$STELLAR_ACCOUNT" \
+        --id "$id" \
+        --send=no \
+        -- "$fn" "$@"
+}
+
+# Strict Soroban strkey validator. Strkeys are base32 (RFC 4648):
+# uppercase A-Z plus digits 2-7. Total length is 56 chars including the
+# 'C' contract-type prefix.
+valid_contract_id() { [[ "$1" =~ ^C[A-Z2-7]{55}$ ]]; }
+# 64-hex WASM hash
+valid_wasm_hash()   { [[ "$1" =~ ^[0-9a-fA-F]{64}$ ]]; }
+
+_capture_stellar() {
+    # Internal: run a stellar CLI command, capturing stdout / stderr to two
+    # temp files, then echo the stdout file path on success.
+    # Called INSIDE a $() command substitution, so it MUST NOT call die()
+    # or exit() — both only kill the subshell, not the parent, leaving
+    # the caller with an empty capture. On failure, print the error to
+    # stderr (which the parent sees), echo a sentinel string to stdout
+    # (so the $() capture is non-empty — crucial for grep/cat downstream
+    # to produce an actionable error), and return non-zero so set -e in
+    # the parent kills the deploy.
+    local desc="$1"; shift
+    local sout serr rc
+    sout=$(mktemp)    || return 1
+    serr=$(mktemp)    || { rm -f "$sout"; return 1; }
+    "$@" >"$sout" 2>"$serr" && rc=0 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$serr" >&2
+        rm -f "$serr"
+        printf '%s\n' "$sout"    # caller can still inspect the partial stdout
+        return "$rc"
+    fi
+    rm -f "$serr"
+    printf '%s\n' "$sout"
+}
+
+safe_deploy_sim() {
+    local wasm="$1"; shift
+    printf '[DRY-RUN] stellar contract deploy --wasm %s %s\n' "$wasm" "$*" >&2
+    DRY_RUN_TX_COUNT=$((DRY_RUN_TX_COUNT + 1))
+    printf 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n'
+}
+
+safe_install_sim() {
+    local wasm="$1"
+    printf '[DRY-RUN] stellar contract upload --wasm %s\n' "$wasm" >&2
+    DRY_RUN_TX_COUNT=$((DRY_RUN_TX_COUNT + 1))
+    printf '0000000000000000000000000000000000000000000000000000000000000000\n'
+}
+
+# Non-simulatable invoke (contract doesn't exist yet). Just log + count.
+_dry_invoke() {
+    local id="$1" fn="$2"; shift 2
+    info "[DRY-RUN] stellar contract invoke --id $id -- $fn $*"
+    DRY_RUN_TX_COUNT=$((DRY_RUN_TX_COUNT + 1))
+}
+
+safe_deploy() {
+    # Usage: safe_deploy <wasm-path> [-- constructor-args…]
+    local wasm="$1"; shift
+    if is_dry_run; then
+        safe_deploy_sim "$wasm" "$@"
+        return 0
+    fi
+    local sout addr
+    _capture_stellar "Deploy ($wasm)" \
+        stellar contract deploy \
+            --wasm "$wasm" \
+            --source "$STELLAR_ACCOUNT" \
+            --network "$STELLAR_NETWORK" \
+            "$@"
+    # _capture_stellar printed the sout path to stdout; the errs we capture
+    # from the regular output via unset-strict capture
+    sout=$(set +e; _capture_stellar "Deploy ($wasm)" \
+        stellar contract deploy \
+            --wasm "$wasm" \
+            --source "$STELLAR_ACCOUNT" \
+            --network "$STELLAR_NETWORK" \
+            "$@"; true)
+    [ -n "$sout" ] || die "Deploy ($wasm) failed — see error above"
+    # Parse contract ID from stdout only (stellar CLI prints status to stderr).
+    addr=$(grep -oE 'C[A-Z2-7]{55}' "$sout" | tail -1)
+    if ! valid_contract_id "$addr"; then
+        err "stdout was:"; cat "$sout" >&2
+        rm -f "$sout"
+        die "Could not parse contract ID from stellar CLI output"
+    fi
+    rm -f "$sout"
+    printf '%s\n' "$addr"
+}
+
+safe_install() {
+    # Uploads WASM to the ledger and returns the hash. Usage: safe_install <wasm-path>
+    local wasm="$1" sout hash
+    if is_dry_run; then
+        printf '[DRY-RUN] stellar contract upload --wasm %s\n' "$wasm" >&2
+        printf '0000000000000000000000000000000000000000000000000000000000000000\n'
+        return 0
+    fi
+    sout=$(_capture_stellar "Upload ($wasm)" \
+        stellar contract upload \
+            --wasm "$wasm" \
+            --source "$STELLAR_ACCOUNT" \
+            --network "$STELLAR_NETWORK") || true
+    [ -n "$sout" ] || die "Upload ($wasm) failed — see error above"
+    # WASM hash is on stdout; transaction hash (if any) is on stderr — so
+    # parsing only stdout avoids picking the tx hash by accident.
+    hash=$(grep -oE '[0-9a-fA-F]{64}' "$sout" | tail -1)
+    if ! valid_wasm_hash "$hash"; then
+        err "stdout was:"; cat "$sout" >&2
+        rm -f "$sout"
+        die "Could not parse WASM hash from stellar CLI output"
+    fi
+    rm -f "$sout"
+    printf '%s\n' "$hash"
+}
+
+# -------------------------------------------------------------------
+# Deployment record (deployment-<network>.json)
+# -------------------------------------------------------------------
+deployment_get() {
+    # deployment_get <jq-path>; returns empty string if missing/null
+    [ -f "$DEPLOYMENT_FILE" ] || { printf ''; return; }
+    jq -r "$1 // empty" "$DEPLOYMENT_FILE" 2>/dev/null || printf ''
+}
+
+deployment_has_bridge() {
+    local b; b=$(deployment_get '.contracts.bridge')
+    valid_contract_id "$b"
+}
+
+backup_deployment() {
+    [ -f "$DEPLOYMENT_FILE" ] || return 0
+    local ts; ts=$(date -u +"%Y%m%dT%H%M%SZ")
+    local bak="${DEPLOYMENT_FILE%.json}.${ts}.json.bak"
+    cp "$DEPLOYMENT_FILE" "$bak"
+    info "Backed up prior deployment to: $bak"
+}
+
+write_deployment() {
+    local bridge="$1" messenger="$2" wasm_hash="$3"
+    local ts; ts=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+    backup_deployment
+    jq -n \
+        --arg network "$STELLAR_NETWORK" \
+        --arg ts "$ts" \
+        --arg deployer "$STELLAR_ACCOUNT" \
+        --arg bridge "$bridge" \
+        --arg messenger "$messenger" \
+        --arg wasm_hash "$wasm_hash" \
+        --arg gateway "${AXELAR_GATEWAY:-}" \
+        --arg gas_service "${AXELAR_GAS_SERVICE:-}" \
+        --arg gas_token "${AXELAR_GAS_TOKEN:-}" \
+        --arg evm_chains "${EVM_CHAINS:-}" \
+        '{
+            network: $network,
+            timestamp: $ts,
+            deployer: $deployer,
+            contracts: { bridge: $bridge, messenger_axelar: $messenger, wrapped_pt_wasm_hash: $wasm_hash },
+            axelar: { gateway: $gateway, gas_service: $gas_service, gas_token: $gas_token },
+            configuration: { evm_chains: $evm_chains }
+        }' > "$DEPLOYMENT_FILE"
+    ok "Deployment record written: $DEPLOYMENT_FILE"
+}
+
+# Resolve BRIDGE_ADDRESS / MESSENGER_ADDRESS from JSON if not in env
+resolve_bridge_addr() {
+    if [ -z "${BRIDGE_ADDRESS:-}" ]; then
+        BRIDGE_ADDRESS=$(deployment_get '.contracts.bridge')
+    fi
+    valid_contract_id "${BRIDGE_ADDRESS:-}" \
+        || die "Stellar BRIDGE_ADDRESS (the C... strkey of the Stellar PT bridge contract) not found.
+Either:
+  1. Export it:  BRIDGE_ADDRESS=C... make <target>
+  2. Or ensure contracts/stellar/deployment-${STELLAR_NETWORK}.json exists (created by 'make deploy STELLAR_NETWORK=${STELLAR_NETWORK}').
+Note: this is the STELLAR bridge contract address, not the EVM bridge — the EVM messenger goes in EVM_MESSENGER (for set-trusted-remote)."
+}
+
+resolve_messenger_addr() {
+    if [ -z "${MESSENGER_ADDRESS:-}" ]; then
+        MESSENGER_ADDRESS=$(deployment_get '.contracts.messenger_axelar')
+    fi
+    valid_contract_id "${MESSENGER_ADDRESS:-}" \
+        || die "MESSENGER_ADDRESS not found. Pass MESSENGER_ADDRESS=C... or run 'make deploy' first."
+}
+
+# -------------------------------------------------------------------
+# WASM build / validation
+# -------------------------------------------------------------------
+require_wasm() {
+    # Usage: require_wasm <stem>  -> echoes wasm path
+    # `stellar contract build --optimize` optimizes in-place (no separate
+    # .optimized.wasm). We accept either file on either network and let the
+    # caller's `make optimize` prerequisite (enforced by the Makefile on
+    # mainnet) guarantee that the .wasm IS optimized.
+    local stem="$1"
+    local wasm="$TARGET_DIR/${stem}.wasm"
+    [ -f "$wasm" ] || die "WASM not found: $wasm — run 'make optimize'."
+    printf '%s\n' "$wasm"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: deploy
+# -------------------------------------------------------------------
+_prompt() {
+    # Usage: _prompt <label> <default>  => reads a line, echoes answer (or default)
+    local label="$1" def="$2" reply
+    printf '  %s [%s]: ' "$label" "$def"
+    read -r reply
+    printf '%s\n' "${reply:-$def}"
+}
+
+_run_dry_run_wizard() {
+    # Interactive dry-run: prompt for every deploy variable so you can
+    # test alternative configurations without editing .env.
+    warn "=== DRY-RUN MODE — no transactions will be submitted ==="
+    echo ""
+    echo "Configure the deployment parameters below (press Enter to keep the default):"
+    echo ""
+
+    # Network
+    local network
+    printf '  Network (testnet|mainnet) [%s]: ' "$STELLAR_NETWORK"
+    read -r network
+    STELLAR_NETWORK="${network:-$STELLAR_NETWORK}"
+
+    # Account
+    local acct
+    printf '  Stellar account alias [%s]: ' "$STELLAR_ACCOUNT"
+    read -r acct
+    STELLAR_ACCOUNT="${acct:-$STELLAR_ACCOUNT}"
+
+    # WASM
+    local wasm_opt
+    printf '  Use optimized WASM? (y/n) [y]: '
+    read -r wasm_opt
+    case "${wasm_opt:-y}" in y|Y|yes|YES) DRY_RUN_OPTIMIZED=1 ;; *) DRY_RUN_OPTIMIZED=0 ;; esac
+
+    # Axelar
+    echo ""
+    echo "Axelar contracts on Stellar:"
+    local gw gs gt
+    printf '  Gateway [%s]: ' "${AXELAR_GATEWAY:-}"
+    read -r gw
+    printf '  Gas Service [%s]: ' "${AXELAR_GAS_SERVICE:-}"
+    read -r gs
+    printf '  Gas Token [%s]: ' "${AXELAR_GAS_TOKEN:-}"
+    read -r gt
+    AXELAR_GATEWAY="${gw:-${AXELAR_GATEWAY:-}}"
+    AXELAR_GAS_SERVICE="${gs:-${AXELAR_GAS_SERVICE:-}}"
+    AXELAR_GAS_TOKEN="${gt:-${AXELAR_GAS_TOKEN:-}}"
+
+    # EVM chains
+    echo ""
+    echo "EVM chain mappings (name:id,...) — e.g. ethereum:1,base:8453"
+    local chains
+    printf '  EVM_CHAINS [%s]: ' "${EVM_CHAINS:-}"
+    read -r chains
+    EVM_CHAINS="${chains:-${EVM_CHAINS:-}}"
+
+    # Fee recipient / admin
+    echo ""
+    local admin; admin=$(stellar keys address "$STELLAR_ACCOUNT")
+    local fee
+    printf '  Fee recipient / admin [%s]: ' "$admin"
+    read -r fee
+    DRY_RUN_FEE_RECIPIENT="${fee:-$admin}"
+    DRY_RUN_ADMIN="$admin"
+
+    echo ""
+    echo "--- Dry-run plan follows ---"
+    echo ""
+}
+
+_require_wasm_dry() {
+    local stem="$1"
+    local wasm="$TARGET_DIR/${stem}.wasm"
+    if [ -f "$wasm" ]; then
+        if [ "${DRY_RUN_OPTIMIZED:-1}" = "1" ]; then
+            printf '[DRY-RUN] using optimized %s\n' "$wasm" >&2
+        else
+            printf '[DRY-RUN] using %s\n' "$wasm" >&2
+        fi
+        printf '%s\n' "$wasm"
+        return
+    fi
+    warn "WASM not built: $wasm"
+    printf '%s\n' "$wasm"
+}
+
+cmd_deploy() {
+    require_tools
+    : "${AXELAR_GATEWAY:?AXELAR_GATEWAY required (Makefile exports it)}"
+    : "${AXELAR_GAS_SERVICE:?AXELAR_GAS_SERVICE required}"
+    : "${AXELAR_GAS_TOKEN:?AXELAR_GAS_TOKEN required}"
+
+    info "Stellar network: $STELLAR_NETWORK"
+    info "Deployer:        $STELLAR_ACCOUNT ($(stellar keys address "$STELLAR_ACCOUNT"))"
+    info "Axelar gateway:  $AXELAR_GATEWAY"
+
+    if is_dry_run; then
+        _run_dry_run_wizard
+        : "${AXELAR_GATEWAY:?}"
+        : "${AXELAR_GAS_SERVICE:?}"
+        : "${AXELAR_GAS_TOKEN:?}"
+    elif is_resume; then
+        : "${BRIDGE_ADDRESS:?BRIDGE_ADDRESS required for resume (output from failed deploy)}"
+        : "${MESSENGER_ADDRESS:?MESSENGER_ADDRESS required for resume}"
+        : "${WASM_HASH:?WASM_HASH required for resume (wasm hash from failed deploy)}"
+        valid_contract_id "$BRIDGE_ADDRESS" || die "BRIDGE_ADDRESS must be C..."
+        valid_contract_id "$MESSENGER_ADDRESS" || die "MESSENGER_ADDRESS must be C..."
+        valid_wasm_hash "$WASM_HASH" || die "WASM_HASH must be 64 hex"
+        info "=== RESUMING partial deploy ==="
+        info "Bridge:    $BRIDGE_ADDRESS"
+        info "Messenger: $MESSENGER_ADDRESS"
+        info "WASM hash: $WASM_HASH"
+
+        if is_mainnet; then
+            check_clean_git
+            check_balance
+            guard_mainnet
+        fi
+        start_cost_tracking
+    else
+        if is_mainnet; then
+            check_clean_git
+            check_balance
+        fi
+
+        if deployment_has_bridge; then
+            local existing; existing=$(deployment_get '.contracts.bridge')
+            warn "Existing deployment found: bridge=$existing"
+            warn "Re-running will redeploy ALL contracts and burn fees."
+            [ "${FORCE:-0}" = "1" ] || die "Refusing to redeploy. Pass FORCE=1 to override."
+            warn "FORCE=1 — proceeding with redeploy."
+        fi
+
+        if is_mainnet; then
+            guard_mainnet
+        fi
+
+        start_cost_tracking
+    fi
+
+    local admin; admin=$(stellar keys address "$STELLAR_ACCOUNT")
+    local fee_recipient="$admin"
+    if is_dry_run; then
+        admin="${DRY_RUN_ADMIN:-$admin}"
+        fee_recipient="${DRY_RUN_FEE_RECIPIENT:-$admin}"
+    fi
+
+    if is_resume; then
+        info "Step 1-3/5: Skipped (contracts already on-chain)"
+        local wasm_hash="$WASM_HASH"
+        local messenger="$MESSENGER_ADDRESS"
+        local bridge="$BRIDGE_ADDRESS"
+    else
+        info "Step 1/5: Install wrapped-PT WASM"
+        local wrapped_wasm
+        if is_dry_run; then wrapped_wasm=$(_require_wasm_dry wrapped_pt); else wrapped_wasm=$(require_wasm wrapped_pt); fi
+        local wasm_hash; wasm_hash=$(safe_install "$wrapped_wasm")
+        ok "Wrapped PT WASM hash: $wasm_hash"
+
+        info "Step 2/5: Deploy Axelar messenger"
+        local messenger_wasm
+        if is_dry_run; then messenger_wasm=$(_require_wasm_dry bridge_axelar); else messenger_wasm=$(require_wasm bridge_axelar); fi
+        local messenger; messenger=$(safe_deploy "$messenger_wasm")
+        ok "Messenger: $messenger"
+
+        info "Step 3/5: Deploy PT bridge"
+        local bridge_wasm
+        if is_dry_run; then bridge_wasm=$(_require_wasm_dry pt_bridge); else bridge_wasm=$(require_wasm pt_bridge); fi
+        local bridge; bridge=$(safe_deploy "$bridge_wasm")
+        ok "Bridge: $bridge"
+    fi
+
+    info "Step 4/5: Initialize contracts"
+    safe_invoke "$bridge" initialize \
+        --admin "$admin" \
+        --messenger "$messenger" \
+        --fee_recipient "$fee_recipient" \
+        || warn "Bridge initialize failed (already initialized, or transaction landed despite earlier timeout)"
+
+    safe_invoke "$messenger" initialize \
+        --admin "$admin" \
+        --gateway "$AXELAR_GATEWAY" \
+        --gas_service "$AXELAR_GAS_SERVICE" \
+        --gas_token "$AXELAR_GAS_TOKEN" \
+        --bridge "$bridge" \
+        || warn "Messenger initialize failed (already initialized, or transaction landed despite earlier timeout)"
+
+    safe_invoke "$bridge" set_wasm_hash --wasm_hash "$wasm_hash"
+    ok "Initialized + WASM hash set"
+
+    info "Step 5/5: Configure EVM chain mappings"
+    if [ -n "${EVM_CHAINS:-}" ]; then
+        # EVM_CHAINS format: "name1:id1,name2:id2" (e.g. "ethereum:1,base:8453")
+        # Names must be Axelar-style identifiers — lowercase letters, digits,
+        # hyphens; never colons. We validate strictly up front so a bad entry
+        # fails before any chain mapping tx is submitted.
+        local pair name cid
+        IFS=',' read -ra pairs <<< "$EVM_CHAINS"
+        for pair in "${pairs[@]}"; do
+            [[ "$pair" =~ ^[a-z0-9-]+:[0-9]+$ ]] \
+                || die "Bad EVM_CHAINS entry: '$pair' (expected '<lowercase-name>:<chain_id>')"
+            name="${pair%:*}"
+            cid="${pair##*:}"
+            info "  set_chain_name $cid -> $name"
+            # Soroban Symbol/String args must be passed as JSON-quoted strings;
+            # the literal double quotes inside the value are required.
+            safe_invoke "$bridge" set_chain_name \
+                --chain_id "$cid" \
+                --chain_name "\"$name\""
+        done
+        ok "EVM chain mappings configured"
+    else
+        warn "EVM_CHAINS unset — skipping chain name mapping."
+    fi
+
+    if is_dry_run; then
+        info ""
+        info "[DRY-RUN] Would write deployment record: $DEPLOYMENT_FILE"
+        info ""
+        info "Dry-run plan: $DRY_RUN_TX_COUNT transactions (upload + deploys + inits + chain mappings)"
+        info ""
+        info "For real XLM cost: run 'make deploy STELLAR_NETWORK=testnet' with"
+        info "the same parameters. Soroban fees are deterministic per-op — the"
+        info "testnet pre/post balance delta equals your mainnet cost."
+    else
+        write_deployment "$bridge" "$messenger" "$wasm_hash"
+    fi
+
+    cat <<EOF
+
+${BOLD}=== $(is_dry_run && echo "Dry-run plan complete" || echo "Deployment complete") ===${NC}
+  Network:    $STELLAR_NETWORK
+  Bridge:     $bridge
+  Messenger:  $messenger
+  WASM hash:  $wasm_hash
+
+Next steps:
+  1. Deploy EVM bridges (see contracts/evm).
+  2. For each EVM chain, run:
+       make set-trusted-remote EVM_CHAIN=<name> EVM_MESSENGER=0x...   # the EVM AxelarMessenger contract
+  3. Configure fees / rate limits as needed:
+       make set-fee BPS=50 RECIPIENT=G...
+       make set-rate-limit PT=C... MAX=<units> WINDOW=<seconds>
+EOF
+}
+
+# -------------------------------------------------------------------
+# Subcommand: deploy-fake-pt (opt-in)
+# -------------------------------------------------------------------
+cmd_deploy_fake_pt() {
+    require_tools
+    is_mainnet && die "deploy-fake-pt is testnet-only. Real PTs come from Spectra on mainnet."
+    : "${FAKE_PT_DECIMALS:=18}"
+    : "${FAKE_PT_NAME:=Test Principal Token}"
+    : "${FAKE_PT_SYMBOL:=tPT}"
+    : "${FAKE_PT_MINT_AMOUNT:=10000000000000000000000}"
+    : "${FAKE_PT_MATURITY:?FAKE_PT_MATURITY required (unix timestamp). No default for safety.}"
+
+    start_cost_tracking
+
+    local admin; admin=$(stellar keys address "$STELLAR_ACCOUNT")
+    local wasm; wasm=$(require_wasm fake_pt)
+
+    info "Deploying fake-PT (decimals=$FAKE_PT_DECIMALS, maturity=$FAKE_PT_MATURITY)"
+    local addr; addr=$(safe_deploy "$wasm" -- \
+        --admin "$admin" \
+        --decimals "$FAKE_PT_DECIMALS" \
+        --name "\"$FAKE_PT_NAME\"" \
+        --symbol "\"$FAKE_PT_SYMBOL\"" \
+        --maturity "$FAKE_PT_MATURITY")
+    ok "Fake PT: $addr"
+
+    info "Minting $FAKE_PT_MINT_AMOUNT to $admin"
+    safe_invoke "$addr" mint --to "$admin" --amount "$FAKE_PT_MINT_AMOUNT"
+    ok "Mint complete"
+
+    printf '\n%sFake PT address:%s %s\n' "$BOLD" "$NC" "$addr"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-trusted-remote
+# -------------------------------------------------------------------
+cmd_set_trusted_remote() {
+    : "${EVM_CHAIN:?EVM_CHAIN required (e.g. ethereum, base)}"
+    : "${EVM_MESSENGER:?EVM_MESSENGER required (0x... EVM AxelarMessenger in EIP-55 checksum casing — NOT the bridge proxy)}"
+    [[ "$EVM_MESSENGER" =~ ^0x[a-fA-F0-9]{40}$ ]] || die "EVM_MESSENGER must be 0x + 40 hex chars"
+    # Axelar's Stellar gateway delivers source_address in EIP-55 checksum
+    # casing (verified empirically against axelarscan API). Pass through
+    # whatever the caller provides — they are responsible for matching the
+    # exact casing the gateway will use.
+    local remote="$EVM_MESSENGER"
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Setting trusted remote on $BRIDGE_ADDRESS: $EVM_CHAIN -> $remote"
+    # Soroban String args require JSON-quoted values (literal " inside the
+    # value), hence the extra escape layer.
+    safe_invoke "$BRIDGE_ADDRESS" set_trusted_remote \
+        --chain "\"$EVM_CHAIN\"" \
+        --address "\"$remote\""
+    ok "Trusted remote set"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-fee
+# -------------------------------------------------------------------
+cmd_set_fee() {
+    : "${BPS:?BPS required (bridge fee in bps; max 1000 = 10%)}"
+    : "${RECIPIENT:?RECIPIENT required (G... or C... address)}"
+    [ "$BPS" -le 1000 ] || die "BPS must be <= 1000 (10% cap)"
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Setting fee_recipient=$RECIPIENT, bridge_fee=$BPS bps"
+    safe_invoke "$BRIDGE_ADDRESS" set_fee_recipient --fee_recipient "$RECIPIENT"
+    safe_invoke "$BRIDGE_ADDRESS" set_bridge_fee --fee_bps "$BPS"
+    if [ -n "${BRIDGE_BACK_BPS:-}" ]; then
+        [ "$BRIDGE_BACK_BPS" -le 1000 ] || die "BRIDGE_BACK_BPS must be <= 1000"
+        safe_invoke "$BRIDGE_ADDRESS" set_bridge_back_fee --fee_bps "$BRIDGE_BACK_BPS"
+        ok "bridge_back_fee=$BRIDGE_BACK_BPS bps"
+    fi
+    ok "Fees configured"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-rate-limit (per-PT)
+# -------------------------------------------------------------------
+cmd_set_rate_limit() {
+    : "${PT:?PT required (wrapped-PT contract address, C...)}"
+    : "${MAX:?MAX required (max volume per window; 0 = block this PT, omit = unlimited)}"
+    : "${WINDOW:?WINDOW required (window seconds, e.g. 86400 for daily)}"
+    valid_contract_id "$PT" || die "PT must be a Soroban contract ID (C...)"
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Rate limit: PT=$PT MAX=$MAX WINDOW=${WINDOW}s"
+    safe_invoke "$BRIDGE_ADDRESS" set_rate_limit_for_pt \
+        --wrapped_pt "$PT" \
+        --max_volume_per_window "$MAX" \
+        --window_seconds "$WINDOW"
+    ok "Rate limit applied"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-wasm-hash
+# -------------------------------------------------------------------
+cmd_set_wasm_hash() {
+    : "${HASH:?HASH required (64-hex wasm hash)}"
+    valid_wasm_hash "$HASH" || die "HASH must be 64 hex chars"
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Setting wrapped-PT WASM hash on bridge: $HASH"
+    safe_invoke "$BRIDGE_ADDRESS" set_wasm_hash --wasm_hash "$HASH"
+    ok "WASM hash set"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-roles
+# -------------------------------------------------------------------
+cmd_set_roles() {
+    : "${ROLE:?ROLE required (operator|guardian|upgrader|admin)}"
+    : "${NEW:?NEW required (new address)}"
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    case "$ROLE" in
+        operator) safe_invoke "$BRIDGE_ADDRESS" set_operator --new_operator "$NEW" ;;
+        guardian) safe_invoke "$BRIDGE_ADDRESS" set_guardian --new_guardian "$NEW" ;;
+        upgrader) safe_invoke "$BRIDGE_ADDRESS" set_upgrader --new_upgrader "$NEW" ;;
+        admin)    safe_invoke "$BRIDGE_ADDRESS" set_admin    --new_admin    "$NEW" ;;
+        *) die "ROLE must be operator|guardian|upgrader|admin (got: $ROLE)" ;;
+    esac
+    ok "$ROLE rotated to $NEW"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: set-messenger / set-messenger-bridge
+# -------------------------------------------------------------------
+cmd_set_messenger() {
+    : "${MESSENGER:?MESSENGER required (new messenger contract address)}"
+    valid_contract_id "$MESSENGER" || die "MESSENGER must be C..."
+    resolve_bridge_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Migrating bridge messenger to $MESSENGER (no trusted-remote rewiring)"
+    # Empty Vec<Symbol> / Vec<String> for chains+remotes is encoded as the
+    # literal '[]' JSON value. If you need to rewire trusted remotes during
+    # migration, run set-trusted-remote afterwards per-chain.
+    safe_invoke "$BRIDGE_ADDRESS" migrate_messenger \
+        --messenger "$MESSENGER" \
+        --chains '[]' \
+        --new_remotes '[]'
+    ok "Messenger migrated"
+}
+
+cmd_set_messenger_bridge() {
+    : "${BRIDGE:?BRIDGE required (bridge contract address)}"
+    valid_contract_id "$BRIDGE" || die "BRIDGE must be C..."
+    resolve_messenger_addr
+    guard_mainnet
+    start_cost_tracking
+    info "Setting bridge on messenger $MESSENGER_ADDRESS -> $BRIDGE"
+    safe_invoke "$MESSENGER_ADDRESS" set_bridge --bridge "$BRIDGE"
+    ok "Messenger bridge updated"
+}
+
+# -------------------------------------------------------------------
+# Subcommand: pause / unpause
+# -------------------------------------------------------------------
+cmd_pause()   { resolve_bridge_addr; guard_mainnet; start_cost_tracking; safe_invoke "$BRIDGE_ADDRESS" pause;   ok "Bridge paused"; }
+cmd_unpause() { resolve_bridge_addr; guard_mainnet; start_cost_tracking; safe_invoke "$BRIDGE_ADDRESS" unpause; ok "Bridge unpaused"; }
+
+# -------------------------------------------------------------------
+# Subcommand: status
+# -------------------------------------------------------------------
+cmd_status() {
+    resolve_bridge_addr
+    printf '\n%s== Bridge status ==%s\n' "$BOLD" "$NC"
+    printf '  Address:    %s\n' "$BRIDGE_ADDRESS"
+    printf '  Network:    %s\n' "$STELLAR_NETWORK"
+    local fields=(admin operator guardian upgrader messenger paused fee_bps fee_recipient)
+    local fns=(get_admin get_operator get_guardian get_upgrader get_messenger is_paused get_fee_bps get_fee_recipient)
+    local i v
+    for i in "${!fields[@]}"; do
+        printf '  %-12s ' "${fields[$i]}:"
+        v=$(safe_query "$BRIDGE_ADDRESS" "${fns[$i]}" 2>/dev/null || echo "N/A")
+        printf '%s\n' "$v"
+    done
+}
+
+# -------------------------------------------------------------------
+# Subcommand: query (generic read-only)
+# -------------------------------------------------------------------
+cmd_query() {
+    : "${FN:?FN required (contract function to call)}"
+    resolve_bridge_addr
+    # ARGS is an unsafe-eval-style string; only used for read-only ops.
+    # Prefer passing args after `--`: scripts/bridge query get_x -- --a 1
+    if [ "$#" -gt 0 ]; then
+        safe_query "$BRIDGE_ADDRESS" "$FN" "$@"
+    else
+        safe_query "$BRIDGE_ADDRESS" "$FN"
+    fi
+}
+
+# -------------------------------------------------------------------
+# Help
+# -------------------------------------------------------------------
+cmd_help() {
+    cat <<'EOF'
+Spectra Stellar Bridge — unified dispatcher.
+
+This is the single shell entrypoint behind the Makefile. Users should
+normally invoke `make <target>` instead of calling this directly; the
+Makefile exports the env vars (STELLAR_NETWORK, STELLAR_ACCOUNT,
+AXELAR_GATEWAY, …) that this script consumes.
+
+Usage:
+  scripts/bridge <subcommand> [args]
+
+Subcommands:
+  deploy                       Deploy + initialize bridge stack
+  deploy-fake-pt               Opt-in: deploy fake-PT and mint to deployer
+  set-trusted-remote           Set trusted remote for an EVM chain
+  set-fee                      Configure bridge fee BPS + recipient
+  set-rate-limit               Per-PT rate limit
+  set-wasm-hash                Update wrapped-PT WASM hash on bridge
+  set-roles                    Rotate operator/guardian/upgrader/admin
+  set-messenger                Swap messenger adapter on bridge
+  set-messenger-bridge         Update bridge address on messenger
+  pause | unpause              Emergency pause / unpause
+  status                       Snapshot of bridge configuration
+  query                        Generic read-only invoke
+  help                         Show this help
+EOF
+}
+
+# -------------------------------------------------------------------
+# Dispatch
+# -------------------------------------------------------------------
+[ "$#" -ge 1 ] || { cmd_help; exit 1; }
+SUBCMD="$1"; shift
+case "$SUBCMD" in
+    deploy)               cmd_deploy "$@" ;;
+    deploy-fake-pt)       cmd_deploy_fake_pt "$@" ;;
+    set-trusted-remote)   cmd_set_trusted_remote "$@" ;;
+    set-fee)              cmd_set_fee "$@" ;;
+    set-rate-limit)       cmd_set_rate_limit "$@" ;;
+    set-wasm-hash)        cmd_set_wasm_hash "$@" ;;
+    set-roles)            cmd_set_roles "$@" ;;
+    set-messenger)        cmd_set_messenger "$@" ;;
+    set-messenger-bridge) cmd_set_messenger_bridge "$@" ;;
+    pause)                cmd_pause "$@" ;;
+    unpause)              cmd_unpause "$@" ;;
+    status)               cmd_status "$@" ;;
+    query)                cmd_query "$@" ;;
+    help|-h|--help)       cmd_help ;;
+    *) err "Unknown subcommand: $SUBCMD"; cmd_help; exit 1 ;;
+esac

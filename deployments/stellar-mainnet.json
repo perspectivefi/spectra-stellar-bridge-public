@@ -1,0 +1,29 @@
+{
+  "network": "mainnet",
+  "timestamp": null,
+  "deployer": null,
+  "contracts": {
+    "registry": null,
+    "bridge": null,
+    "wrapped_pt_wasm_hash": null
+  },
+  "axelar": {
+    "_note": "TODO: Update with actual Stellar mainnet Axelar addresses when available",
+    "gateway": "PLACEHOLDER_AXELAR_GATEWAY",
+    "gas_service": "PLACEHOLDER_AXELAR_GAS_SERVICE",
+    "gas_token": "PLACEHOLDER_AXELAR_GAS_TOKEN"
+  },
+  "configuration": {
+    "evm_chains": [
+      {
+        "chain": "base",
+        "bridge": null
+      }
+    ]
+  },
+  "_comments": {
+    "note": "Stellar mainnet deployment - Axelar Stellar mainnet addresses pending",
+    "status": "Axelar Stellar mainnet integration expected 2026",
+    "usage": "Update axelar addresses when available, then run: make deploy-mainnet STELLAR_ACCOUNT=mainnet-deployer"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "network": "base",
+  "chainId": 8453,
+  "deployedAt": null,
+  "deployer": null,
+  "contracts": {
+    "PTBridge": {
+      "proxy": null,
+      "implementation": null
+    },
+    "AxelarMessenger": {
+      "proxy": null,
+      "implementation": null
+    }
+  },
+  "axelar": {
+    "gateway": "0xe432150cce91c13a887f7D836923d5597adD8E31",
+    "gasService": "0x2d5d7d31F671F86C782533cc367F14109a082712"
+  },
+  "configuration": {
+    "stellarBridgeAddress": null,
+    "stellarChainIdentifier": "stellar",
+    "trustedRemote": {
+      "chain": "stellar",
+      "address": null,
+      "configuredTx": null
+    }
+  },
+  "transactions": {
+    "deployAxelarMessengerImpl": null,
+    "deployAxelarMessengerProxy": null,
+    "deployPTBridgeImpl": null,
+    "deployPTBridgeProxy": null
+  },
+  "blockNumber": null,
+  "totalCost": null,
+  "verified": false,
+  "verifiedAt": null,
+  "_comments": {
+    "note": "Base mainnet deployment - fill in after running DeployBaseScript",
+    "usage": "forge script script/DeployProxy.s.sol:DeployBaseScript --rpc-url $BASE_RPC_URL --broadcast --verify --etherscan-api-key $BASESCAN_API_KEY --slow"
+  }
+}

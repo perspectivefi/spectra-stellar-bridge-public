@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+    "contracts/bridge",
+    "contracts/bridge-traits",
+    "contracts/bridge-axelar",
+    "contracts/wrapped-pt",
+    "contracts/fake-pt",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "BUSL-1.1"
+repository = "https://github.com/perspectivefi/spectra-bridge-stellar"
+
+[workspace.dependencies]
+soroban-sdk = "25.3.0"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = true
+debug = 0
+strip = "symbols"
+debug-assertions = false
+panic = "abort"
+codegen-units = 1
+lto = true
+
+[profile.release-with-logs]
+inherits = "release"
+debug-assertions = true
