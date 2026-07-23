@@ -103,3 +103,44 @@ pub trait WrappedPt {
     /// Burns wrapped PT tokens from an address (bridge only)
     fn burn_by_bridge(env: Env, from: Address, amount: i128);
 }
+
+/// The outbound interface of the core `PtBridge` contract, used by callers such
+/// as the Router to bridge PT to EVM. Both bridge calls return the 32-byte
+/// cross-chain message id on success; a client must decode that (not `()`),
+/// otherwise a successful call traps and reverts the transaction.
+#[contractclient(name = "PtBridgeClient")]
+pub trait PtBridge {
+    /// Returns the configured messenger adapter address.
+    fn get_messenger(env: Env) -> Address;
+
+    /// Returns the bridge-back fee, in basis points.
+    fn get_bridge_back_fee_bps(env: Env) -> u32;
+
+    /// Locks a native Stellar PT and sends a mint message to the EVM side.
+    /// Returns the cross-chain message id.
+    fn bridge_native_pt_to_evm(
+        env: Env,
+        sender: Address,
+        pt: Address,
+        amount: i128,
+        target_chain_id: u32,
+        evm_recipient: BytesN<20>,
+        gas_amount: i128,
+        refund_address: Option<Address>,
+        min_amount_out: i128,
+    ) -> BytesN<32>;
+
+    /// Burns a bridge-issued wrapped PT and sends an unlock message to EVM.
+    /// Returns the cross-chain message id.
+    fn bridge_back_to_evm(
+        env: Env,
+        sender: Address,
+        wrapped_pt: Address,
+        amount: i128,
+        target_chain_id: u32,
+        evm_recipient: BytesN<20>,
+        gas_amount: i128,
+        refund_address: Option<Address>,
+        min_amount_out: i128,
+    ) -> BytesN<32>;
+}
