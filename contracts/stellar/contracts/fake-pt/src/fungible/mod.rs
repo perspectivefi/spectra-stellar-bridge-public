@@ -1,6 +1,4 @@
-//! SEP-41 Fungible Token implementation based on OpenZeppelin Stellar Contracts v0.6.0,
-//! used under the MIT License (Copyright (c) OpenZeppelin). See
-//! THIRD_PARTY_NOTICES.md for the full copyright and permission notice.
+//! SEP-41 Fungible Token implementation based on OpenZeppelin Stellar Contracts v0.6.0.
 //!
 //! Provides base storage, events, error types, and the `Base` helper for
 //! balance/allowance/supply management. The `FungibleToken` trait is NOT used

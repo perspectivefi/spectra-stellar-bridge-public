@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# replay-stuck-tx — re-execute a stuck Axelar GMP message on the Stellar side
+#
+# Usage:
+#   EVM_TX=0x4659744e... ./scripts/replay-stuck-tx
+#   (or via 'make replay-stuck-tx EVM_TX=...')
+#
+# Fetches sourceChain / sourceAddress / payload / messageId from the
+# Axelarscan GMP API based on the EVM source tx hash, then invokes
+# execute() on the Stellar destination Axelar messenger.
+#
+# Useful when an EVM -> Stellar GMP message landed but the destination
+# contract reverted (e.g. the trusted remote was misconfigured), and
+# Axelar's relayer doesn't auto-retry. After fixing the destination
+# state, run this to replay the message instead of broadcasting a new
+# EVM tx (which would burn another bridge tx + Axelar gas).
+
+set -euo pipefail
+
+: "${EVM_TX:?EVM_TX required (Axelar EVM source tx hash, 0x-prefixed)}"
+: "${STELLAR_ACCOUNT:?STELLAR_ACCOUNT required (stellar CLI identity)}"
+: "${STELLAR_NETWORK:=mainnet}"
+: "${STELLAR_INCLUSION_FEE:=1000}"
+: "${AXELAR_API:=https://api.axelarscan.io/gmp/searchGMP}"
+
+command -v jq >/dev/null   || { echo "jq is required" >&2; exit 1; }
+command -v curl >/dev/null || { echo "curl is required" >&2; exit 1; }
+command -v stellar >/dev/null || { echo "stellar CLI is required" >&2; exit 1; }
+
+echo "[i] Fetching GMP details for $EVM_TX from $AXELAR_API"
+DATA=$(curl -fsS "${AXELAR_API}?txHash=${EVM_TX}" | jq -c '.data[0] // empty')
+if [[ -z "$DATA" ]]; then
+  echo "[!] No GMP entry found for $EVM_TX" >&2
+  echo "    (the indexer may not have picked it up yet; wait ~30s and retry)" >&2
+  exit 1
+fi
+
+SOURCE_CHAIN=$(jq -r '.approved.returnValues.sourceChain // empty'                      <<<"$DATA")
+SOURCE_ADDRESS=$(jq -r '.approved.returnValues.sourceAddress // .call.returnValues.sender // empty' <<<"$DATA")
+DEST_CONTRACT=$(jq -r '.approved.returnValues.contractAddress // .call.returnValues.destinationContractAddress // empty' <<<"$DATA")
+PAYLOAD=$(jq -r '.call.returnValues.payload // empty'                                   <<<"$DATA")
+EVENT_INDEX=$(jq -r '.call.eventIndex // 0'                                              <<<"$DATA")
+MESSAGE_ID="${EVM_TX}-${EVENT_INDEX}"
+
+for v in SOURCE_CHAIN SOURCE_ADDRESS PAYLOAD DEST_CONTRACT; do
+  val="${!v}"
+  if [[ -z "$val" || "$val" == "null" ]]; then
+    echo "[!] Axelar API response missing $v — message may not be approved yet" >&2
+    exit 1
+  fi
+done
+
+# Drop 0x prefix from payload — stellar CLI expects raw hex for Bytes args.
+PAYLOAD_HEX="${PAYLOAD#0x}"
+PAYLOAD_BYTES=$((${#PAYLOAD_HEX} / 2))
+
+cat <<EOF
+[plan] Re-execute Axelar GMP message
+  destination:    $DEST_CONTRACT
+  source_chain:   $SOURCE_CHAIN
+  source_address: $SOURCE_ADDRESS
+  message_id:     $MESSAGE_ID
+  payload size:   ${PAYLOAD_BYTES} bytes
+  network:        $STELLAR_NETWORK   (account: $STELLAR_ACCOUNT, inclusion fee: $STELLAR_INCLUSION_FEE)
+EOF
+
+if [[ "$STELLAR_NETWORK" == "mainnet" ]]; then
+  if [[ "${STELLAR_CONFIRM_MAINNET:-}" != "I_UNDERSTAND" ]]; then
+    if [[ -t 0 ]]; then
+      printf '\nType MAINNET to proceed (anything else aborts): '
+      read -r confirm
+      [[ "$confirm" == "MAINNET" ]] || { echo "Aborted."; exit 1; }
+    else
+      echo "[!] Refusing to broadcast on mainnet without confirmation." >&2
+      echo "    Set STELLAR_CONFIRM_MAINNET=I_UNDERSTAND or run interactively." >&2
+      exit 1
+    fi
+  fi
+fi
+
+# Soroban String args need JSON-quoted values; Bytes takes plain hex.
+stellar contract invoke \
+  --id "$DEST_CONTRACT" \
+  --source-account "$STELLAR_ACCOUNT" \
+  --network "$STELLAR_NETWORK" \
+  --send=yes \
+  --inclusion-fee "$STELLAR_INCLUSION_FEE" \
+  -- execute \
+  --source_chain   "\"$SOURCE_CHAIN\"" \
+  --message_id     "\"$MESSAGE_ID\"" \
+  --source_address "\"$SOURCE_ADDRESS\"" \
+  --payload        "$PAYLOAD_HEX"

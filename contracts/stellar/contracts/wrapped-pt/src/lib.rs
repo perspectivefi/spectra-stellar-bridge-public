@@ -1,6 +1,11 @@
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 mod fungible;
+#[cfg(test)]
+mod fuzz;
 
 use fungible::Base;
 use soroban_sdk::{

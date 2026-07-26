@@ -1,16 +1,23 @@
 {
   "network": "base",
   "chainId": 8453,
-  "deployedAt": null,
-  "deployer": null,
+  "deployedAt": "2026-05-16T00:00:00Z",
+  "deployer": "0x8306557FC3ee95DC877778DA0f9E438ff00cdF27",
   "contracts": {
     "PTBridge": {
-      "proxy": null,
-      "implementation": null
+      "proxy": "0x7e7401a74c7d3aba87c9a3797162d96503255add",
+      "implementation": "0x92f31746b397b5a6a6858714f60faaeb6a196a57"
     },
     "AxelarMessenger": {
-      "proxy": null,
-      "implementation": null
+      "proxy": "0x442d81fbaa5dd71adf3cda4b8ea945c25a63f36a",
+      "implementation": "0x1d761372e5f06b04147454b7c1c10de284b57492"
+    },
+    "WrappedStellarPT": {
+      "beacon": "0xd439b84b7344393368d15da65f883ffdf742b578",
+      "implementation": "0xdfab3d67edbb8593393b8f378da446ccb0883e71"
+    },
+    "AccessManager": {
+      "address": "0x316b8de1c1c8a2e990d3e5b52e9c2222401799d0"
     }
   },
   "axelar": {
@@ -18,26 +25,23 @@
     "gasService": "0x2d5d7d31F671F86C782533cc367F14109a082712"
   },
   "configuration": {
-    "stellarBridgeAddress": null,
+    "stellarBridgeAddress": "CACMUSAUMYFVDLWMGDQE7C5M3L4DVZLXY3U3FSVW3KQ4N747RI6I67YW",
     "stellarChainIdentifier": "stellar",
     "trustedRemote": {
       "chain": "stellar",
-      "address": null,
+      "address": "CACMUSAUMYFVDLWMGDQE7C5M3L4DVZLXY3U3FSVW3KQ4N747RI6I67YW",
       "configuredTx": null
     }
   },
   "transactions": {
-    "deployAxelarMessengerImpl": null,
-    "deployAxelarMessengerProxy": null,
-    "deployPTBridgeImpl": null,
-    "deployPTBridgeProxy": null
+    "deployAxelarMessengerImpl": "0x1d761372e5f06b04147454b7c1c10de284b57492",
+    "deployAxelarMessengerProxy": "0x442d81fbaa5dd71adf3cda4b8ea945c25a63f36a",
+    "deployPTBridgeImpl": "0x92f31746b397b5a6a6858714f60faaeb6a196a57",
+    "deployPTBridgeProxy": "0x7e7401a74c7d3aba87c9a3797162d96503255add"
   },
-  "blockNumber": null,
-  "totalCost": null,
   "verified": false,
-  "verifiedAt": null,
   "_comments": {
-    "note": "Base mainnet deployment - fill in after running DeployBaseScript",
+    "note": "Base mainnet deployment - filled from broadcast/DeployProxy.s.sol/8453",
     "usage": "forge script script/DeployProxy.s.sol:DeployBaseScript --rpc-url $BASE_RPC_URL --broadcast --verify --etherscan-api-key $BASESCAN_API_KEY --slow"
   }
 }

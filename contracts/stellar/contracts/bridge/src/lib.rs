@@ -1,5 +1,8 @@
 #![no_std]
 
+#[cfg(test)]
+mod fuzz_balance_invariant;
+
 use bridge_traits::{MessengerClient, PrincipalTokenClient, WrappedPtClient};
 use soroban_sdk::{
     contract, contracterror, contractevent, contractimpl, contracttype, symbol_short, token,

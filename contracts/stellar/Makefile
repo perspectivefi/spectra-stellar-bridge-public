@@ -9,7 +9,7 @@
 
 .PHONY: help build optimize test fmt fmt-check lint clean \
         deploy dry-run deploy-fake-pt \
-        set-trusted-remote set-fee set-rate-limit set-wasm-hash \
+        set-trusted-remote replay-stuck-tx set-fee set-rate-limit set-wasm-hash \
         set-roles set-messenger set-messenger-bridge \
         pause unpause status query
 
@@ -99,6 +99,10 @@ clean:
 #                         DEPLOY
 # =============================================================
 
+# Default to testnet (override with STELLAR_NETWORK=mainnet)
+STELLAR_NETWORK ?= testnet
+STELLAR_SOURCE_ACCOUNT := $(STELLAR_ACCOUNT)
+SCRIPTS_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))scripts
 # Full bridge deploy + init + EVM chain wiring.
 # Mainnet auto-runs `optimize` first; testnet uses whatever's built.
 deploy: $(if $(filter mainnet,$(STELLAR_NETWORK)),optimize)
@@ -127,6 +131,15 @@ deploy-fake-pt:
 #   make set-trusted-remote EVM_CHAIN=ethereum EVM_MESSENGER=0x...
 set-trusted-remote:
 	@EVM_CHAIN=$(EVM_CHAIN) EVM_MESSENGER=$(EVM_MESSENGER) STELLAR_INCLUSION_FEE=$(STELLAR_INCLUSION_FEE) $(BRIDGE) set-trusted-remote
+
+# Re-execute a stuck Axelar GMP message on the Stellar destination.
+# Reads sourceChain / sourceAddress / payload / messageId from the
+# Axelarscan GMP API by EVM source tx hash, then calls execute() on the
+# Stellar messenger. Useful after fixing the destination state (trusted
+# remote, chain_name mapping, etc.) when Axelar's relayer doesn't auto-retry.
+#   make replay-stuck-tx EVM_TX=0x...
+replay-stuck-tx:
+	@EVM_TX=$(EVM_TX) STELLAR_ACCOUNT=$(STELLAR_ACCOUNT) STELLAR_NETWORK=$(STELLAR_NETWORK) STELLAR_INCLUSION_FEE=$(STELLAR_INCLUSION_FEE) ./scripts/replay-stuck-tx
 
 # make set-fee BPS=50 RECIPIENT=G... [BRIDGE_BACK_BPS=...]
 set-fee:
@@ -174,29 +187,34 @@ query:
 # =============================================================
 
 help:
-	@echo "Spectra PT Bridge — Stellar contracts"
+	@echo "Spectra PT Bridge - Stellar Contracts"
 	@echo ""
-	@echo "Common env (all targets):"
-	@echo "  STELLAR_NETWORK   testnet|mainnet (default: testnet)"
-	@echo "  STELLAR_ACCOUNT   stellar keys alias (required)"
+	@echo "Build targets:"
+	@echo "  build          - Build contracts in debug mode"
+	@echo "  build-release  - Build contracts in release mode"
+	@echo "  optimize       - Optimize contracts for deployment"
+	@echo "  test           - Run all tests"
+	@echo "  clean          - Clean build artifacts"
 	@echo ""
-	@echo "Mainnet-only confirmation:"
-	@echo "  Interactive: type 'MAINNET' when prompted"
-	@echo "  CI:          STELLAR_CONFIRM_MAINNET=I_UNDERSTAND"
-	@echo "  Override git-clean check (emergency): STELLAR_ALLOW_DIRTY=1"
+	@echo "Testnet deployment targets:"
+	@echo "  deploy-testnet    - Show testnet deployment guide"
+	@echo "  deploy-messenger  - Deploy Axelar messenger adapter (testnet)"
+	@echo "  deploy-bridge     - Deploy bridge contract (testnet)"
+	@echo "  deploy-wrapped-pt - Deploy wrapped PT token (testnet)"
 	@echo ""
-	@echo "Build:"
-	@echo "  build / optimize / test / fmt / fmt-check / lint / clean"
+	@echo "Mainnet deployment targets:"
+	@echo "  deploy-mainnet            - Show mainnet deployment guide"
+	@echo "  deploy-messenger-mainnet  - Deploy Axelar messenger (mainnet)"
+	@echo "  deploy-bridge-mainnet     - Deploy bridge contract (mainnet)"
+	@echo "  check-mainnet-config      - Verify mainnet configuration"
 	@echo ""
-	@echo "Deploy:"
-	@echo "  deploy                 Full bridge deploy + init + EVM chain wiring"
-	@echo "                         Env: EVM_CHAINS='name:id,name:id' (defaulted per network)"
-	@echo "                         Re-runs blocked unless FORCE=1"
-	@echo "  dry-run                Print the deploy plan (no tx submitted; no XLM spent)"
-	@echo "  deploy-fake-pt         Opt-in fake-PT; required: MATURITY=<unix-ts>"
+	@echo "Configuration targets:"
+	@echo "  set-trusted-remote         - Configure trusted EVM bridge (testnet)"
+	@echo "  set-trusted-remote-mainnet - Configure trusted EVM bridge (mainnet)"
 	@echo ""
 	@echo "Configure:"
 	@echo "  set-trusted-remote     EVM_CHAIN=<name> EVM_MESSENGER=0x... (the EVM AxelarMessenger, NOT the bridge proxy)"
+	@echo "  replay-stuck-tx        EVM_TX=0x...   Re-execute a stuck Axelar GMP message on Stellar (uses Axelarscan API)"
 	@echo "  set-fee                BPS=<bps> RECIPIENT=<addr> [BRIDGE_BACK_BPS=<bps>]"
 	@echo "  set-rate-limit         PT=C... MAX=<units> WINDOW=<seconds>"
 	@echo "  set-wasm-hash          HASH=<64-hex>"
@@ -205,13 +223,33 @@ help:
 	@echo "  set-messenger-bridge   BRIDGE_ADDR=C..."
 	@echo "  pause / unpause"
 	@echo ""
-	@echo "Read-only:"
-	@echo "  status                 Bridge configuration snapshot"
-	@echo "  query                  FN=<fn> [pass args after --]"
+	@echo "Required environment variables:"
+	@echo "  STELLAR_ACCOUNT    - Your Stellar account name"
+	@echo "  BRIDGE_ADDRESS     - Deployed bridge address"
+	@echo "  EVM_CHAIN          - EVM chain identifier (e.g., ethereum-sepolia, base)"
+	@echo "  EVM_BRIDGE_ADDRESS - EVM bridge contract address"
 	@echo ""
-	@echo "Examples:"
-	@echo "  make deploy STELLAR_NETWORK=testnet"
-	@echo "  STELLAR_CONFIRM_MAINNET=I_UNDERSTAND \\"
-	@echo "    make deploy STELLAR_NETWORK=mainnet"
-	@echo "  make set-trusted-remote EVM_CHAIN=ethereum EVM_MESSENGER=0xabc..."
-	@echo "  make set-fee BPS=50 RECIPIENT=G..."
+	@echo "Mainnet-specific variables (required for mainnet deployment):"
+	@echo "  AXELAR_GATEWAY_MAINNET     - Axelar Gateway on Stellar mainnet"
+	@echo "  AXELAR_GAS_SERVICE_MAINNET - Axelar Gas Service on Stellar mainnet"
+	@echo "  AXELAR_GAS_TOKEN_MAINNET   - Axelar Gas Token on Stellar mainnet"
+	@echo ""
+	@echo "Wrapper PT lookup:"
+	@echo "  find-wrapper-pt            - Find Stellar wrapper PT from EVM tx hash"
+	@echo "  find-evm-wrapper-pt        - Find EVM wrapper PT from Stellar tx hash"
+
+# =============================================================
+#                    WRAPPER PT LOOKUP
+# =============================================================
+
+# Find Stellar Wrapped PT address given an EVM source tx hash
+find-wrapper-pt:
+	@echo "Enter the EVM source transaction hash:"
+	@read -r TX_HASH; \
+	NETWORK=$(STELLAR_NETWORK) $(SCRIPTS_DIR)/find-dest-wrapper-pt.sh "$$TX_HASH"
+
+# Find EVM Wrapped Stellar PT address given a Stellar source tx hash
+find-evm-wrapper-pt:
+	@echo "Enter the Stellar source transaction hash:"
+	@read -r TX_HASH; \
+	$(SCRIPTS_DIR)/find-evm-wrapper-pt.sh "$$TX_HASH"
