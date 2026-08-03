@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BUSL-1.1
 //! Fuzz tests for the per-user balance invariant:
 //!
 //!   For every address `u`, the user's wrapped-PT balance equals the running

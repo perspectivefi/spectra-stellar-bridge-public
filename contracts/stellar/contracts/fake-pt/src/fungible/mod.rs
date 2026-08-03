@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! SEP-41 Fungible Token implementation based on OpenZeppelin Stellar Contracts v0.6.0.
 //!
 //! Provides base storage, events, error types, and the `Base` helper for

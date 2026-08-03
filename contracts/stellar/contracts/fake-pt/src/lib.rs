@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: BUSL-1.1
 #![no_std]
 //! FakePT — minimal SEP-41 token for bridge mainnet integration tests.
 //!

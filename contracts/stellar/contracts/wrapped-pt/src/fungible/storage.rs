@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 //! Storage implementation for the SEP-41 fungible token.
 //! Based on OpenZeppelin Stellar Contracts v0.6.0.
 
