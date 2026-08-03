@@ -1,6 +1,6 @@
 Business Source License 1.1
 
-License text copyright (c) 2020 MariaDB Corporation Ab, All Rights Reserved.
+License text copyright (c) 2017 MariaDB Corporation Ab, All Rights Reserved.
 "Business Source License" is a trademark of MariaDB Corporation Ab.
 
 -----------------------------------------------------------------------------
@@ -10,13 +10,14 @@ Parameters
 Licensor:             Perspective
 
 Licensed Work:        Spectra Stellar Bridge
-                      The Licensed Work is (c) 2026 Perspective.
+                      The Licensed Work is (c) 2026 Perspective
 
 Additional Use Grant: None
 
-Change Date:          None
+Change Date:          The fourth anniversary of the first publicly available
+                      distribution of the Licensed Work under this License
 
-Change License:       None
+Change License:       GNU General Public License v2.0 or later
 
 -----------------------------------------------------------------------------
 
