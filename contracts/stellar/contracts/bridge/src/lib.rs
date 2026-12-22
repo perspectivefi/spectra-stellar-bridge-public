@@ -143,6 +143,7 @@ pub enum BridgeError {
     LengthMismatch = 15,
     InvalidRecipient = 16,
     MinAmountOutNotMet = 17,
+    TargetChainMismatch = 18,
 
 
 }
@@ -696,6 +697,15 @@ impl PtBridge {
             return Err(BridgeError::PtNotRegistered);
         }
         Self::extend_persistent_ttl(&env, &wpt_key);
+
+        // A wrapped PT can only return to its origin chain. The unlock
+        // message names the PT by its EVM address alone, and the same address
+        // can hold a different PT on another chain (the Spectra factory shares
+        // an address across chains). Sending the message to another chain
+        // would release PTs that other users locked there.
+        if target_chain_id != origin_chain_id {
+            return Err(BridgeError::TargetChainMismatch);
+        }
 
         // Use origin from the verified key, not from the untrusted contract
         let verified_arr = origin_key.to_array();
@@ -3874,6 +3884,40 @@ mod test {
 
 
         assert!(result.is_err()); // PtNotRegistered
+    }
+
+    #[test]
+    fn test_bridge_back_to_evm_other_chain_than_origin_fails() {
+        // The wrapped PT comes from chain 1. Chain 8453 is a trusted, supported
+        // chain, but the PT address may name a different PT there.
+        let (env, client, sender, wrapped_pt, _) = setup_bridge_back_env();
+        let base = String::from_str(&env, "base");
+        client.set_chain_name(&8453u32, &base);
+        client.set_trusted_remote(&base, &String::from_str(&env, "0xdeadbeef"));
+        let evm_recipient = BytesN::from_array(&env, &[0xBBu8; 20]);
+        let balance_before = MockWrappedPTClient::new(&env, &wrapped_pt).balance(&sender);
+
+        let result = client.try_bridge_back_to_evm(
+            &sender, &wrapped_pt, &1000, &8453u32, &evm_recipient, &0i128, &None, &0,
+        );
+
+        assert_eq!(result, Err(Ok(BridgeError::TargetChainMismatch)));
+        assert_eq!(MockWrappedPTClient::new(&env, &wrapped_pt).balance(&sender), balance_before);
+    }
+
+    #[test]
+    fn test_bridge_back_to_evm_origin_chain_succeeds_when_other_chains_are_trusted() {
+        let (env, client, sender, wrapped_pt, _) = setup_bridge_back_env();
+        let base = String::from_str(&env, "base");
+        client.set_chain_name(&8453u32, &base);
+        client.set_trusted_remote(&base, &String::from_str(&env, "0xdeadbeef"));
+        let evm_recipient = BytesN::from_array(&env, &[0xBBu8; 20]);
+
+        let result = client.try_bridge_back_to_evm(
+            &sender, &wrapped_pt, &1000, &1u32, &evm_recipient, &0i128, &None, &0,
+        );
+
+        assert!(result.is_ok());
     }
 
     #[test]

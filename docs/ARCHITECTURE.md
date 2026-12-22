@@ -149,6 +149,9 @@ struct BridgeFromStellarMsg {
 ### Attack Vectors Mitigated
 - **Fake Messages**: Validated via Axelar gateway
 - **Replay Attacks**: Unique message IDs tracked
+- **Cross-chain PT address collision**: `bridge_back_to_evm` only sends a wrapped
+  PT back to its origin chain (`TargetChainMismatch` otherwise). The unlock message
+  names the PT by address, and that address can hold another PT on another chain.
 - **Reentrancy**: Guard modifiers on state-changing functions
 - **Overflow**: Solidity 0.8+ native checks / Rust safe math
 
