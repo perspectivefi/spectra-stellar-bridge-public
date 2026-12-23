@@ -316,6 +316,7 @@ cd contracts/stellar && cargo test
 - Per-PT rate limiting (no global limit, symmetric with EVM). Unset = `i128::MAX` (unlimited), `0` = block the PT, `v > 0` = enforce at `v`
 - Wrapped PT validation via forward mapping on both EVM (`_isWrappedStellarPt`) and Stellar (`DataKey::WrappedPt`)
 - Origin data derived from verified storage, not from untrusted contract responses
+- Wrapped PTs return only to their origin chain: `bridge_back_to_evm` reverts with `TargetChainMismatch` otherwise, because the same PT address can name a different PT on another EVM chain
 - Configurable chain ID → Axelar name mapping (operator-managed, no hardcoded chains)
 - Role-based access control: admin, operator, guardian, upgrader (EVM: AccessManaged, Stellar: instance storage)
 - Fee collection with configurable BPS (max 10% / 1000 bps), separate bridge and bridge-back fees

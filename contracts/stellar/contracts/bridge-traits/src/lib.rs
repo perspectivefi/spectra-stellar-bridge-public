@@ -132,6 +132,7 @@ pub trait PtBridge {
     ) -> BytesN<32>;
 
     /// Burns a bridge-issued wrapped PT and sends an unlock message to EVM.
+    /// `target_chain_id` must equal the wrapped PT's origin chain.
     /// Returns the cross-chain message id.
     fn bridge_back_to_evm(
         env: Env,
